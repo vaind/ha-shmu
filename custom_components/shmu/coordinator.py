@@ -665,7 +665,7 @@ class ShmuDataUpdateCoordinator(DataUpdateCoordinator[ShmuData]):
     @callback
     def async_schedule_refresh(self) -> None:
         """(Re)arm the one-shot timer for the next grid boundary + offset."""
-        if self._refresh_stopped:
+        if self._refresh_stopped or self.hass.is_stopping:
             return
         if self._unsub_refresh is not None:
             self._unsub_refresh()
@@ -692,13 +692,27 @@ class ShmuDataUpdateCoordinator(DataUpdateCoordinator[ShmuData]):
             self._unsub_refresh()
             self._unsub_refresh = None
 
-    async def _handle_scheduled_refresh(self, _now: datetime) -> None:
+    @callback
+    def _handle_scheduled_refresh(self, _now: datetime) -> None:
+        """Start the poll as a background task, which a shutdown cancels.
+
+        Home Assistant leaves any other task running until the end of the
+        shutdown and then logs a warning about it.
+        """
         self._unsub_refresh = None
+        if self.hass.is_stopping:
+            return
+        self.config_entry.async_create_background_task(
+            self.hass, self._async_scheduled_refresh(), f"{DOMAIN} scheduled refresh"
+        )
+
+    async def _async_scheduled_refresh(self) -> None:
         try:
             await self.async_request_refresh()
         finally:
             # Always keep polling, even if this cycle failed — unless the
-            # entry was unloaded meanwhile, which the scheduler checks.
+            # entry was unloaded or Home Assistant is stopping, which the
+            # scheduler checks.
             self.async_schedule_refresh()
 
     def _keep_previous[T](

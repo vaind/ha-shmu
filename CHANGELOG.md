@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Sensors no longer skip a 5-minute update when a connection to SHMÚ is reset while it is being opened, which the log showed as `Connection reset by peer`. The integration now tries again at once, up to two more times.
+- Restarting Home Assistant while the integration is fetching data no longer logs a warning that a `ShmuDataUpdateCoordinator` task `was still running after final writes shutdown stage`.
 
 ## [1.2.0] - 2026-11-27
 
