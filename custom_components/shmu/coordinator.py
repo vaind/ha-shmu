@@ -475,7 +475,9 @@ class ShmuDataUpdateCoordinator(DataUpdateCoordinator[ShmuData]):
         self._failures_since_success = 0
         #: Grid scheduling state.
         self._next_refresh_at: datetime | None = None
-        self._unsub_refresh: CALLBACK_TYPE | None = None
+        #: Not named ``_unsub_refresh``: the base class keeps its own timer
+        #: there and cancels it at the start of every refresh.
+        self._unsub_grid_refresh: CALLBACK_TYPE | None = None
         #: Set on unload; an in-flight refresh must not re-arm the timer after
         #: it (see ``async_cancel_refresh``). Our own flag rather than the
         #: base class's private shutdown state, which is not API.
@@ -667,14 +669,14 @@ class ShmuDataUpdateCoordinator(DataUpdateCoordinator[ShmuData]):
         """(Re)arm the one-shot timer for the next grid boundary + offset."""
         if self._refresh_stopped or self.hass.is_stopping:
             return
-        if self._unsub_refresh is not None:
-            self._unsub_refresh()
+        if self._unsub_grid_refresh is not None:
+            self._unsub_grid_refresh()
         now = dt_util.utcnow()
         target = _next_grid_time(now, POLL_INTERVAL_MINUTES) + timedelta(
             seconds=self._offset_seconds()
         )
         self._next_refresh_at = target
-        self._unsub_refresh = async_track_point_in_utc_time(
+        self._unsub_grid_refresh = async_track_point_in_utc_time(
             self.hass, self._handle_scheduled_refresh, target
         )
 
@@ -688,9 +690,9 @@ class ShmuDataUpdateCoordinator(DataUpdateCoordinator[ShmuData]):
         to honour. A reload builds a new coordinator, so this is one-way.
         """
         self._refresh_stopped = True
-        if self._unsub_refresh is not None:
-            self._unsub_refresh()
-            self._unsub_refresh = None
+        if self._unsub_grid_refresh is not None:
+            self._unsub_grid_refresh()
+            self._unsub_grid_refresh = None
 
     @callback
     def _handle_scheduled_refresh(self, _now: datetime) -> None:
@@ -699,7 +701,7 @@ class ShmuDataUpdateCoordinator(DataUpdateCoordinator[ShmuData]):
         Home Assistant leaves any other task running until the end of the
         shutdown and then logs a warning about it.
         """
-        self._unsub_refresh = None
+        self._unsub_grid_refresh = None
         if self.hass.is_stopping:
             return
         self.config_entry.async_create_background_task(

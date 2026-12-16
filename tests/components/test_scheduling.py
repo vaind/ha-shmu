@@ -99,10 +99,10 @@ async def test_unload_during_a_refresh_does_not_rearm_the_timer(
         release.set()
         await task
 
-    assert coordinator._unsub_refresh is None
+    assert coordinator._unsub_grid_refresh is None
     # And a late re-arm attempt from anywhere else is refused too.
     coordinator.async_schedule_refresh()
-    assert coordinator._unsub_refresh is None
+    assert coordinator._unsub_grid_refresh is None
 
 
 async def test_shutdown_cancels_a_refresh_in_flight(
@@ -136,7 +136,7 @@ async def test_shutdown_cancels_a_refresh_in_flight(
     assert cancelled.is_set()
     assert "was still running after final writes shutdown stage" not in caplog.text
     # The interrupted refresh must not arm a poll that fires after the shutdown.
-    assert coordinator._unsub_refresh is None
+    assert coordinator._unsub_grid_refresh is None
 
 
 async def test_no_refresh_starts_during_shutdown(hass: HomeAssistant) -> None:
@@ -155,4 +155,29 @@ async def test_no_refresh_starts_during_shutdown(hass: HomeAssistant) -> None:
         await hass.async_block_till_done(wait_background_tasks=True)
 
     refresh.assert_not_called()
-    assert coordinator._unsub_refresh is None
+    assert coordinator._unsub_grid_refresh is None
+
+
+async def test_manual_refresh_keeps_the_grid_poll(hass: HomeAssistant) -> None:
+    """The next grid poll still fires after a refresh somebody asked for.
+
+    The ``homeassistant.update_entity`` action refreshes outside the grid. The
+    base class then cancels its own timer, which must not be ours.
+    """
+    config_entry = MockConfigEntry(domain=DOMAIN, data={CONF_IND_KLI: 11858})
+    coordinator = ShmuDataUpdateCoordinator(hass, config_entry, object())
+
+    with patch.object(coordinator, "_async_update_data") as update:
+        coordinator.async_schedule_refresh()
+        due = coordinator._next_refresh_at
+        assert due is not None
+
+        await coordinator.async_refresh()
+        assert update.call_count == 1
+
+        async_fire_time_changed(hass, due)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert update.call_count == 2
+
+    coordinator.async_cancel_refresh()
+    await coordinator.async_shutdown()
