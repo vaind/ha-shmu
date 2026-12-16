@@ -6,7 +6,8 @@ import asyncio
 from datetime import UTC, datetime
 from unittest.mock import patch
 
-from homeassistant.core import HomeAssistant
+import pytest
+from homeassistant.core import CoreState, HomeAssistant
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -91,9 +92,7 @@ async def test_unload_during_a_refresh_does_not_rearm_the_timer(
         await release.wait()
 
     with patch.object(coordinator, "async_request_refresh", _slow_refresh):
-        task = hass.async_create_task(
-            coordinator._handle_scheduled_refresh(datetime.now(UTC))
-        )
+        task = hass.async_create_task(coordinator._async_scheduled_refresh())
         await started.wait()
 
         coordinator.async_cancel_refresh()
@@ -103,6 +102,59 @@ async def test_unload_during_a_refresh_does_not_rearm_the_timer(
     assert coordinator._unsub_grid_refresh is None
     # And a late re-arm attempt from anywhere else is refused too.
     coordinator.async_schedule_refresh()
+    assert coordinator._unsub_grid_refresh is None
+
+
+async def test_shutdown_cancels_a_refresh_in_flight(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Stopping Home Assistant during a scheduled refresh cancels it at once.
+
+    Home Assistant cancels only background tasks when it stops. Any other task
+    runs on until the very end, where it is logged as a warning naming us.
+    """
+    config_entry = MockConfigEntry(domain=DOMAIN, data={CONF_IND_KLI: 11858})
+    coordinator = ShmuDataUpdateCoordinator(hass, config_entry, object())
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _hanging_update() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with patch.object(coordinator, "_async_update_data", _hanging_update):
+        coordinator.async_schedule_refresh()
+        async_fire_time_changed(hass, coordinator._next_refresh_at)
+        await started.wait()
+
+        await hass.async_stop(force=True)
+
+    assert cancelled.is_set()
+    assert "was still running after final writes shutdown stage" not in caplog.text
+    # The interrupted refresh must not arm a poll that fires after the shutdown.
+    assert coordinator._unsub_grid_refresh is None
+
+
+async def test_no_refresh_starts_during_shutdown(hass: HomeAssistant) -> None:
+    """A poll that falls due while Home Assistant stops does not run.
+
+    Home Assistant closes its shared HTTP session on the way down, so the
+    refresh could only fail.
+    """
+    config_entry = MockConfigEntry(domain=DOMAIN, data={CONF_IND_KLI: 11858})
+    coordinator = ShmuDataUpdateCoordinator(hass, config_entry, object())
+
+    with patch.object(coordinator, "async_request_refresh") as refresh:
+        coordinator.async_schedule_refresh()
+        hass.set_state(CoreState.stopping)
+        async_fire_time_changed(hass, coordinator._next_refresh_at)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    refresh.assert_not_called()
     assert coordinator._unsub_grid_refresh is None
 
 

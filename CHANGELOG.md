@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Restarting Home Assistant while the integration is fetching data no longer logs a warning that a `ShmuDataUpdateCoordinator` task `was still running after final writes shutdown stage`.
 - Refreshing an entity by hand, for example with the `homeassistant.update_entity` action, no longer stops the automatic updates every 5 minutes. They used to stay off until the integration was reloaded or Home Assistant restarted.
 
 ## [1.2.0] - 2026-11-27
