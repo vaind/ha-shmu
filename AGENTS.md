@@ -59,14 +59,15 @@ Before you add to one of them, look for the fact already stated there or in anot
 - **opendata.shmu.sk serves a broken TLS chain**: it sends only the leaf cert and omits the Sectigo intermediate ("Sectigo Public Server Authentication CA DV R36").
   We bundle that intermediate in `custom_components/shmu/shmu_opendata/certs/` (fetched from the cert's AIA) and add it to a normal trust store.
   **Never** disable verification to fix a TLS error here. Refresh the bundled intermediate instead.
-- **It sometimes hangs up without answering, and we retry only that failure** (#69).
+- **It sometimes hangs up without answering, and we retry only that failure** (#69, #117).
   Production logged `Failed to fetch …: Server disconnected` every 30–60 minutes on 2026-10-14/15 (aiohttp 3.14.4), on every feed, each cleared by the next poll.
   That message is aiohttp's `ServerDisconnectedError`: the server closed the connection before a complete response arrived. A close mid-body reads `Response payload is not completed` (`ClientPayloadError`) instead.
   aiohttp already resends an idempotent request once by itself, so every logged failure hung up twice. `test_recovers_from_a_real_close_without_answer` reproduces that message on loopback.
-  `ShmuClient._request` retries `ServerDisconnectedError`, and only it, up to `DISCONNECT_RETRIES` more times, which is safe because a GET is idempotent (RFC 9112 §9.3.1). The website scrape on `www.shmu.sk` goes through `_request` too.
-  Every other failure goes straight to the coordinator's keep-previous fallback: timeouts, refused connections, error statuses, truncated bodies and connection resets.
-  A reset while connecting (`ClientConnectorError`, `Connection reset by peer`) was seen in production on 2026-11-19 and cleared on a later poll, so we don't retry it (#91).
-  It is not the keep-alive race below, which needs a pooled connection. A reset on an established connection (a bare `ClientOSError`), which the race could produce, has not been seen yet, and would be the case for widening the retry.
+  `ShmuClient._request` retries `ServerDisconnectedError` and a reset while connecting, and only those, up to `DISCONNECT_RETRIES` more times, which is safe because a GET is idempotent (RFC 9112 §9.3.1). The website scrape on `www.shmu.sk` goes through `_request` too.
+  Every other failure goes straight to the coordinator's keep-previous fallback: timeouts, refused connections, error statuses, truncated bodies and resets of an established connection.
+  **A reset while connecting** (`ClientConnectorError`, `Connection reset by peer`) is never resent by aiohttp itself. In December 2026 it cost one production install a feed in about a quarter of its polls, mostly one feed at a time, so we retry at once, without a delay.
+  Its cause is not established: another machine met no reset in 350 new connections on 2026-12-16, so suspect the install's network path before SHMÚ's server.
+  It is not the keep-alive race below, which needs a pooled connection. An established connection breaking (a bare `ClientOSError`), which the race could produce, has been seen once (`Broken pipe`, 2026-12-04), and would be the case for widening the retry if it recurs.
   **Why it hangs up twice is not established.** Apache closes an idle keep-alive connection after ~5 s while aiohttp pools it for 15 s (verified live 2026-10-15), so the two can race. But a replay of one poll never reused a connection idle for more than ~2 s, so something on the server side, or a busy HA event loop, is more likely.
   If the retry stops being enough, instrument the session with an aiohttp `TraceConfig` (new vs reused connection, idle time per attempt) before changing the bound.
   The server speaks HTTP/1.1 only (no `h2` in ALPN, no `Alt-Svc`), so HTTP/2 and QUIC, which would avoid that race, are not available.

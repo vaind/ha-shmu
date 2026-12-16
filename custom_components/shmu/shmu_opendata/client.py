@@ -288,6 +288,13 @@ def _radar_snapshot(frames: Sequence[RadarFrame], product: str) -> RadarSnapshot
     )
 
 
+def _is_hang_up(err: aiohttp.ClientError) -> bool:
+    """Whether the server closed the connection before answering the request."""
+    if isinstance(err, aiohttp.ClientConnectorError):
+        return isinstance(err.os_error, ConnectionResetError)
+    return isinstance(err, aiohttp.ServerDisconnectedError)
+
+
 class ShmuClient:
     """Reads observations and weather warnings from opendata.shmu.sk."""
 
@@ -318,29 +325,28 @@ class ShmuClient:
     async def _request(self, url: str) -> tuple[bytes, datetime | None]:
         """Fetch ``url``; return its body and parsed ``Last-Modified`` (UTC).
 
-        Only a :class:`aiohttp.ServerDisconnectedError` is retried: the server
-        hung up before a complete response arrived, and a GET is idempotent,
-        so resending it is safe. Everything else — timeouts, refused or reset
-        connections, error statuses, a body cut short — fails at once and is
-        left to the caller's keep-previous fallback.
+        Only a server that hung up without answering is retried (see
+        :func:`_is_hang_up`): a GET is idempotent, so resending it is safe.
+        Everything else — timeouts, refused connections, error statuses, a
+        body cut short — fails at once and is left to the caller's
+        keep-previous fallback.
         """
         attempt = 1
         while True:
             try:
                 body, last_modified = await self._request_once(url)
                 break
-            except aiohttp.ServerDisconnectedError as err:
-                if attempt > DISCONNECT_RETRIES:
+            except aiohttp.ClientError as err:
+                if attempt > DISCONNECT_RETRIES or not _is_hang_up(err):
                     raise ShmuConnectionError(f"Failed to fetch {url}: {err}") from err
                 _LOGGER.debug(
-                    "%s closed without answering (attempt %d of %d), retrying",
+                    "%s closed without answering: %s (attempt %d of %d), retrying",
                     url,
+                    err,
                     attempt,
                     DISCONNECT_RETRIES + 1,
                 )
                 attempt += 1
-            except aiohttp.ClientError as err:
-                raise ShmuConnectionError(f"Failed to fetch {url}: {err}") from err
             except TimeoutError as err:
                 raise ShmuConnectionError(f"Timed out fetching {url}") from err
 

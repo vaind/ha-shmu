@@ -59,9 +59,11 @@ DEFAULT_TIMEOUT: Final = 30.0
 #: Extra attempts after the server closes a connection before a complete
 #: response arrived. Apache drops idle keep-alive connections after 5 s
 #: (verified 2026-10-15), so a request can cross that close in flight; aiohttp
-#: resends a GET only once, and in production that resend hung up too. A GET
-#: is idempotent, so sending it again is safe (RFC 9112 §9.3.1). Kept small: a
-#: server that keeps hanging up is down, and the caller's fallback applies.
+#: resends a GET only once, and in production that resend hung up too. A
+#: connection can also be reset while it is still opening, and aiohttp never
+#: resends after that. A GET is idempotent, so sending it again is safe (RFC
+#: 9112 §9.3.1). Kept small: a server that keeps hanging up is down, and the
+#: caller's fallback applies.
 #: Each attempt has its own ``DEFAULT_TIMEOUT``, so a URL's worst case is
 #: three timeouts — accepted, as a hang-up normally arrives within a second.
 DISCONNECT_RETRIES: Final = 2

@@ -11,9 +11,14 @@ between polls is re-registered after ``clear_requests()``.
 from __future__ import annotations
 
 import asyncio
+import errno
+import socket
+import ssl
+import struct
 import threading
 from collections.abc import AsyncIterator, Collection
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -325,39 +330,59 @@ async def test_connection_error_is_wrapped(http, session) -> None:
         await client.async_get_observations()
 
 
-def _disconnect_first(n: int, **response):
-    """A mock ``side_effect`` closing the first ``n`` requests without an answer."""
+def _connect_error(os_error: OSError) -> aiohttp.ClientConnectorError:
+    """What aiohttp raises when opening a connection fails with ``os_error``."""
+    key = SimpleNamespace(host="opendata.shmu.sk", port=443, ssl=True)
+    return aiohttp.ClientConnectorError(key, os_error)
+
+
+_HANG_UPS = [
+    pytest.param(aiohttp.ServerDisconnectedError(), id="closed-without-answer"),
+    pytest.param(
+        _connect_error(
+            ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+        ),
+        id="reset-while-connecting",
+    ),
+]
+
+
+def _hang_up_first(n: int, hang_up: aiohttp.ClientError, **response):
+    """A mock ``side_effect`` failing the first ``n`` requests with ``hang_up``."""
     calls = 0
 
     async def side_effect(method, url, data):
         nonlocal calls
         calls += 1
         if calls <= n:
-            raise aiohttp.ServerDisconnectedError()
+            raise hang_up
         return AiohttpClientMockResponse(method, url, **response)
 
     return side_effect
 
 
-async def test_server_disconnect_is_retried(http, session, caplog) -> None:
+@pytest.mark.parametrize("hang_up", _HANG_UPS)
+async def test_server_hang_up_is_retried(http, session, caplog, hang_up) -> None:
     url = f"{BASE}{WARN}/"
     retries = client_module.DISCONNECT_RETRIES
-    http.get(url, side_effect=_disconnect_first(retries, text=_listing()))
+    http.get(url, side_effect=_hang_up_first(retries, hang_up, text=_listing()))
     client = ShmuClient(session)
     with caplog.at_level("DEBUG", logger=client_module.__name__):
         snap = await client.async_get_warnings()
     assert snap.warnings == []
     assert _fetches(http, url) == retries + 1
-    assert f"{url} closed without answering" in caplog.text
+    assert f"{url} closed without answering: {hang_up}" in caplog.text
 
 
-async def test_persistent_server_disconnect_is_wrapped(http, session) -> None:
+@pytest.mark.parametrize("hang_up", _HANG_UPS)
+async def test_persistent_server_hang_up_is_wrapped(http, session, hang_up) -> None:
     url = f"{BASE}{WARN}/"
     retries = client_module.DISCONNECT_RETRIES
-    http.get(url, side_effect=_disconnect_first(retries + 1, text=_listing()))
+    http.get(url, side_effect=_hang_up_first(retries + 1, hang_up, text=_listing()))
     client = ShmuClient(session)
-    with pytest.raises(ShmuConnectionError, match="Server disconnected"):
+    with pytest.raises(ShmuConnectionError) as raised:
         await client.async_get_warnings()
+    assert raised.value.__cause__ is hang_up
     assert _fetches(http, url) == retries + 1
 
 
@@ -367,13 +392,24 @@ async def test_persistent_server_disconnect_is_wrapped(http, session) -> None:
         # The server may have acted on these, or is plainly down; the
         # coordinator's keep-previous fallback is the right answer to them.
         {"exc": TimeoutError()},
-        {"exc": aiohttp.ClientConnectionError("Connection refused")},
+        {
+            "exc": _connect_error(
+                ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+            )
+        },
+        {"exc": aiohttp.ClientOSError(errno.ECONNRESET, "Connection reset by peer")},
         {"exc": aiohttp.ClientPayloadError("Response payload is not completed")},
         {"status": 503},
     ],
-    ids=["timeout", "connection-refused", "truncated-body", "http-503"],
+    ids=[
+        "timeout",
+        "connection-refused",
+        "reset-after-connecting",
+        "truncated-body",
+        "http-503",
+    ],
 )
-async def test_only_a_server_disconnect_is_retried(http, session, registration) -> None:
+async def test_only_a_server_hang_up_is_retried(http, session, registration) -> None:
     url = f"{BASE}{WARN}/"
     http.get(url, **registration)
     client = ShmuClient(session)
@@ -412,6 +448,37 @@ async def test_recovers_from_a_real_close_without_answer(socket_enabled) -> None
         snap = await client.async_get_warnings()
     assert snap.warnings == []
     assert connections == hang_ups + 1
+
+
+async def test_retries_a_real_reset_during_the_tls_handshake(socket_enabled) -> None:
+    """A real aiohttp session against a server that resets every TLS handshake.
+
+    Pins that this failure surfaces as the retried ``ClientConnectorError``, and
+    that aiohttp does not resend it by itself, which would multiply our attempts.
+    """
+    connections = 0
+
+    async def reset(reader, writer) -> None:
+        nonlocal connections
+        connections += 1
+        await reader.read(1)
+        # A zero linger time makes the close send a reset instead of a FIN.
+        writer.get_extra_info("socket").setsockopt(
+            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+        )
+        writer.transport.abort()
+
+    server = await asyncio.start_server(reset, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server, aiohttp.ClientSession() as real_session:
+        client = ShmuClient(
+            real_session,
+            ssl_context=ssl.create_default_context(),
+            base_url=f"https://127.0.0.1:{port}",
+        )
+        with pytest.raises(ShmuConnectionError, match="Cannot connect to host"):
+            await client.async_get_warnings()
+    assert connections == client_module.DISCONNECT_RETRIES + 1
 
 
 def _register_run(http, fixture, day: str, run: str, hours: list[int]) -> None:
