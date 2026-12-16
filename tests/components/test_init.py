@@ -389,9 +389,13 @@ async def test_unload(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
+    coordinator = entry.runtime_data
+    assert coordinator._unsub_grid_refresh is not None
+
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.NOT_LOADED
+    assert coordinator._unsub_grid_refresh is None
 
 
 # --- Measurement location & device naming -----------------------------------
